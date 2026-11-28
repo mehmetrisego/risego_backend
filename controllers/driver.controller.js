@@ -13,7 +13,6 @@ const yandexFleetApi = require('../services/yandexFleetApi');
 const leaderboardService = require('../services/leaderboardService');
 const authService = require('../services/authService');
 const paymentService = require('../services/paymentService');
-const systemService = require('../services/systemService');
 const { createLogger } = require('../services/logger');
 
 const { sessionParkPartnerId } = require('../middlewares/auth.middleware');
@@ -151,15 +150,6 @@ exports.withdraw = async (req, res) => {
     try {
         if (!db.isConfigured()) return res.status(503).json({ success: false, message: 'Veritabanı yapılandırılmamış.' });
 
-        // Gece bakım penceresi (06:00–07:00 TR): senkronizasyon çalışırken çekim bloke
-        if (systemService.isMaintenanceWindowActive()) {
-            return res.status(503).json({
-                success: false,
-                maintenanceWindow: true,
-                message: 'Sistem gece bakımı sırasında (06:00–07:00) para çekimi geçici olarak kapalıdır. Lütfen saat 07:00\'dan sonra tekrar deneyiniz.'
-            });
-        }
-
         if (isNaN(grossAmount) || grossAmount <= 0) return res.status(400).json({ success: false, message: 'Geçerli bir tutar giriniz.' });
         if (grossAmount <= WITHDRAW_FEE_TL) return res.status(400).json({ success: false, message: `Çekim tutarı en az ${WITHDRAW_FEE_TL + 0.01} TL olmalıdır (${WITHDRAW_FEE_TL} TL çekim ücreti alınmaktadır).` });
 
@@ -294,16 +284,6 @@ exports.getWithdrawStatus = async (req, res) => {
         if (state.cities.includes(sessionParkPartnerId(req))) {
             return res.json({ success: true, canWithdraw: false, suspended: true, message: 'Şehrinizde para çekimi askıya alınmıştır. Yönetici onayı bekleniyor.' });
         }
-        // Gece bakım penceresi
-        if (systemService.isMaintenanceWindowActive()) {
-            return res.json({
-                success: true,
-                canWithdraw: false,
-                maintenanceWindow: true,
-                message: 'Sistem gece bakımı sırasında (06:00–07:00) para çekimi geçici olarak kapalıdır.'
-            });
-        }
-
         const driverId = req.sessionDriver.id;
         if (!db.isConfigured()) return res.json({ success: true, canWithdraw: true, cooldownUntil: null, minutesLeft: 0 });
         const profileRow = await db.query('SELECT last_withdraw_at FROM driver_profiles WHERE driver_id = $1', [driverId]);

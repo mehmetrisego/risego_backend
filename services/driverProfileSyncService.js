@@ -9,9 +9,10 @@ const DELTA_INITIAL_LOOKBACK_MS = Math.max(
     60 * 60 * 1000,
     Number(process.env.DRIVER_SYNC_INITIAL_LOOKBACK_MS || 48 * 60 * 60 * 1000)
 );
-const RECONCILIATION_PAGES_PER_NIGHT = Math.max(
+// Saatlik çalıştığı için her turda park başına az sayfa denetlenir; tam tur birkaç saatte tamamlanır.
+const RECONCILIATION_PAGES_PER_RUN = Math.max(
     1,
-    Number(process.env.DRIVER_SYNC_RECONCILIATION_PAGES || 10)
+    Number(process.env.DRIVER_SYNC_RECONCILIATION_PAGES || 2)
 );
 
 function profileRow(profile, parkPartnerId) {
@@ -148,7 +149,7 @@ async function syncDeltaForPark(park, deadlineAt) {
             }
         });
 
-        if (!complete) throw new Error('Delta senkronizasyonu bakım süresi dolmadan tamamlanamadı.');
+        if (!complete) throw new Error('Delta senkronizasyonu zaman bütçesi içinde tamamlanamadı; sonraki turda devam edecek.');
         await db.query(
             `UPDATE driver_profile_sync_state
              SET delta_synced_through = $2, last_error = NULL, updated_at = NOW()
@@ -177,7 +178,7 @@ async function reconcilePark(park, deadlineAt) {
             includeAccount: false,
             workStatuses: ['working'],
             startOffset,
-            maxPages: RECONCILIATION_PAGES_PER_NIGHT,
+            maxPages: RECONCILIATION_PAGES_PER_RUN,
             pageRetryDelayMs: RATE_LIMIT_DELAY_MS,
             maxPageAttempts: Infinity,
             deadlineAt,

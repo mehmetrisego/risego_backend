@@ -33,13 +33,13 @@ const httpsAgent = new https.Agent(keepAliveAgentOptions);
 
 // ─── Sabitler ──────────────────────────────────────────────────────────
 const PAGE_LIMIT       = 500;              // Her sayfada max sipariş (Yandex max 1000, 500 güvenli)
-const THROTTLE_MS      = 2000;          // Sayfalar arası bekleme 2 saniye (gece sync hızlandırması için)
+const THROTTLE_MS      = 2000;          // Sayfalar arası bekleme 2 saniye
 // Parklar arası gecikme — eski sabit 5 dk kaldırıldı; global hız sınırlayıcı zaten
 // toplam hızı koruyor. Küçük bir nezaket boşluğu yeterli (env ile ayarlanabilir).
 const INTER_PARK_DELAY_MS = Math.max(0, Number(process.env.YANDEX_INTER_PARK_DELAY_MS || 1500));
 const MAX_RETRIES      = 5;               // Hata durumunda max yeniden deneme
 const REQUEST_TIMEOUT  = 30_000;          // 30 saniye HTTP timeout
-// DELTA_INTERVAL kaldırıldı — artık gece 06:00–07:00 bakım penceresi kullanılıyor (cronManager.js)
+// Periyodik delta cronManager'daki gündüz delta işiyle yönetilir (YANDEX_DELTA_INTERVAL_MIN).
 const CACHE_DAYS       = 31;              // Bellekte tutulacak sipariş aralığı (gün) — 512MB RAM için düşürüldü
 const CHUNK_OVERLAP_MS = 45 * 60 * 1000; // Chunk sınırlarında 45 dk overlap (sınır kaybı önleme)
 
@@ -127,7 +127,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 // ─── Akıllı 429/5xx backoff ─────────────────────────────────────────────
 // Öncelik: sunucunun 'Retry-After' header'ı (saniye ya da HTTP-date).
 // Yoksa: üstel backoff (2,4,8,16,32s) + ±%20 jitter, 60s tavan.
-// Sabit 5 dk bekleme yerine — gece bakım penceresinin bütçesini korur.
+// Sabit 5 dk bekleme yerine kısa, üstel bekleme.
 const BACKOFF_BASE_MS    = 2000;
 const BACKOFF_MAX_MS     = 60_000;
 const RETRY_AFTER_CAP_MS = 120_000; // Retry-After aşırı büyük gelirse pencereyi koru
@@ -640,7 +640,7 @@ class LeaderboardService {
      * Davranış:
      *   1. İlk senkronizasyonu başlatır (DB doluysa delta, boşsa full sync).
      *   2. _readyPromise tamamlanana kadar leaderboard istekleri bekler.
-     *   3. Periyodik delta YOK — gece 06:00–07:00 bakım penceresi cronManager tarafından yönetilir.
+     *   3. Periyodik delta cronManager'daki saatlik gündüz delta işiyle yapılır.
      */
     async startCron() {
         console.log('[LeaderboardService] Başlangıç ayarlamaları yapılıyor (Sync kapalı)...');
@@ -655,7 +655,7 @@ class LeaderboardService {
             }
             
             // KULLANICI TALEBİ: Sunucu her başlatıldığında gün ortasında veri çekilmesini istemediği için
-            // bu kısım yorum satırına alındı. Veriler artık SADECE gece 06:00 - 07:00 arasında (runNightlySync ile) çekilecek.
+            // bu kısım yorum satırına alındı. Veriler cronManager'ın saatlik delta işiyle (runNightlySync) çekilir.
             /*
             if (db.isConfigured() && (await dbOrders.getOrderCount()) > 0) {
                 this._ordersFrom = new Date(Date.now() - CACHE_DAYS * 24 * 60 * 60 * 1000);
@@ -671,9 +671,9 @@ class LeaderboardService {
                 this._ordersFrom = new Date(Date.now() - CACHE_DAYS * 24 * 60 * 60 * 1000);
                 this._ordersTo = await dbOrders.getLatestBookedAt() || new Date();
                 this._lastSyncAt = new Date();
-                console.log('[LeaderboardService] Sistem yeniden başlatıldı, gün ortası sync atlandı. Sonraki sync 06:00.');
+                console.log('[LeaderboardService] Sistem yeniden başlatıldı; yolculuklar bir sonraki saatlik delta ile güncellenecek.');
             } else {
-                console.log('[LeaderboardService] UYARI: DB boş. Sipariş verileri ilk gece sync (06:00) çalışana kadar eksik görünebilir.');
+                console.log('[LeaderboardService] UYARI: DB boş. Sipariş verileri ilk delta sync çalışana kadar eksik görünebilir.');
             }
 
         };
@@ -684,15 +684,15 @@ class LeaderboardService {
             console.error('[LeaderboardService] Başlangıç kontrolleri başarısız:', err.message);
         });
 
-        console.log('[LeaderboardService] Başlangıç adımları tamam. Gece sync: cronManager 06:00 TR.');
+        console.log('[LeaderboardService] Başlangıç adımları tamam. Delta sync: cronManager (saatlik).');
     }
 
     /**
-     * Gece bakım penceresi delta sync — cronManager tarafından 06:00 TR'de çağrılır.
+     * Delta sync — cronManager'ın saatlik gündüz delta işi tarafından çağrılır.
      * Son sync'ten bu yana eksik yolculukları çeker + bakiyeleri günceller.
      */
     async runNightlySync() {
-        console.log('[LeaderboardService] 🌙 Gece delta sync başlıyor...');
+        console.log('[LeaderboardService] Delta sync başlıyor...');
         try {
             const needsFull = db.isConfigured()
                 ? (await dbOrders.getOrderCount()) === 0
@@ -703,9 +703,9 @@ class LeaderboardService {
             } else {
                 await this._deltaSync();
             }
-            console.log('[LeaderboardService] ✅ Gece sync tamamlandı.');
+            console.log('[LeaderboardService] ✅ Delta sync tamamlandı.');
         } catch (err) {
-            console.error('[LeaderboardService] ❌ Gece sync hatası:', err.message);
+            console.error('[LeaderboardService] ❌ Delta sync hatası:', err.message);
         }
     }
 

@@ -18,7 +18,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ─── Akıllı 429 backoff (profil sayfalama denetimi) ────────────────────
 // Retry-After header'ı varsa ona uyar; yoksa üstel backoff + jitter (2,4,8,16,32s, 60s tavan).
-// Eski sabit 5 dk bekleme yerine — gece bakım penceresinin (06:00-06:58) bütçesini korur.
+// Eski sabit 5 dk bekleme yerine kısa, üstel bekleme.
 function _parseRetryAfterMs(headers) {
     if (!headers) return null;
     const raw = headers['retry-after'] ?? headers['Retry-After'];
