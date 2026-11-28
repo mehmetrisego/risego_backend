@@ -135,7 +135,7 @@ async function syncDeltaForPark(park, deadlineAt) {
                 const result = await upsertPage(page.profiles, park.partnerId);
                 upserted += result.upserted;
                 skipped += result.skipped;
-                complete = page.received === 0 || page.offset + PAGE_SIZE >= page.total;
+                complete = page.done;
                 console.log(
                     `[DriverProfileSync] ${park.label}: delta offset=${page.offset}, ` +
                     `yazılan=${upserted}, atlanan=${skipped}`
@@ -166,18 +166,18 @@ async function syncDeltaForPark(park, deadlineAt) {
 
 async function reconcilePark(park, deadlineAt) {
     const state = await getState(park.partnerId);
-    const startOffset = Math.max(0, Number(state.reconciliation_offset || 0));
-    let nextOffset = startOffset;
+    const startCursor = state.reconciliation_cursor || null;
+    let nextCursor = startCursor;
     let reachedEnd = false;
     let upserted = 0;
     let skipped = 0;
 
-    console.log(`[DriverProfileSync] ${park.label}: tam denetim offset=${startOffset} noktasından devam ediyor.`);
+    console.log(`[DriverProfileSync] ${park.label}: tam denetim ${startCursor ? `${startCursor} sonrasından` : 'baştan'} devam ediyor.`);
     try {
         await yandexFleetApi.fetchDriverProfilesForParkSource(park, {
             includeAccount: false,
             workStatuses: ['working'],
-            startOffset,
+            startAfter: startCursor,
             maxPages: RECONCILIATION_PAGES_PER_RUN,
             pageRetryDelayMs: RATE_LIMIT_DELAY_MS,
             maxPageAttempts: Infinity,
@@ -186,20 +186,21 @@ async function reconcilePark(park, deadlineAt) {
                 const result = await upsertPage(page.profiles, park.partnerId);
                 upserted += result.upserted;
                 skipped += result.skipped;
-                reachedEnd = page.received === 0 || page.offset + PAGE_SIZE >= page.total;
-                nextOffset = reachedEnd ? 0 : page.offset + PAGE_SIZE;
+                reachedEnd = page.done;
+                nextCursor = page.cursor;
                 await db.query(
                     `UPDATE driver_profile_sync_state
-                     SET reconciliation_offset = $2,
-                         last_full_sync_at = CASE WHEN $2 = 0 THEN NOW() ELSE last_full_sync_at END,
+                     SET reconciliation_cursor = $2,
+                         reconciliation_offset = 0,
+                         last_full_sync_at = CASE WHEN $3 THEN NOW() ELSE last_full_sync_at END,
                          last_error = NULL,
                          updated_at = NOW()
                      WHERE park_partner_id = $1`,
-                    [park.partnerId, nextOffset]
+                    [park.partnerId, nextCursor, reachedEnd]
                 );
                 console.log(
-                    `[DriverProfileSync] ${park.label}: denetim offset=${page.offset}, ` +
-                    `sonraki=${nextOffset}, yazılan=${upserted}, atlanan=${skipped}`
+                    `[DriverProfileSync] ${park.label}: denetim sayfa=${page.offset / PAGE_SIZE + 1}, ` +
+                    `${reachedEnd ? 'tur tamamlandı' : `sonraki=${nextCursor}`}, yazılan=${upserted}, atlanan=${skipped}`
                 );
             },
             onPageRetry: ({ offset, delayMs }) => {
@@ -209,11 +210,11 @@ async function reconcilePark(park, deadlineAt) {
                 );
             }
         });
-        return { park: park.label, upserted, skipped, reachedEnd, nextOffset };
+        return { park: park.label, upserted, skipped, reachedEnd, nextCursor };
     } catch (error) {
         await saveError(park.partnerId, error);
         console.error(`[DriverProfileSync] ${park.label}: tam denetim durdu:`, error.message);
-        return { park: park.label, upserted, skipped, reachedEnd: false, nextOffset, error: error.message };
+        return { park: park.label, upserted, skipped, reachedEnd: false, nextCursor, error: error.message };
     }
 }
 

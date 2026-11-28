@@ -168,13 +168,18 @@ class YandexFleetApi {
      * Tek park için sürücü listesi (telefon doğrulama; önbellek authService'te)
      */
     async fetchDriverProfilesForParkSource(parkSource, options = {}) {
+        // Yandex bu listede offset > 0 isteklerini her zaman 429 ile reddediyor (28.11.2026
+        // testi; belgelenmemiş). Bu yüzden sayfalama zamana göre yapılır: kayıtlar updated_at'e
+        // göre artan sıralanır ve her sayfa offset=0 ile "son görülen updated_at'ten itibaren"
+        // istenir. Filtre sınırı dahil olduğu için sınırdaki tekrarlar id ile elenir.
         const { http, parkId } = this._resolveParkContext(parkSource.partnerId);
-        const allDrivers = [];
-        let offset = Math.max(0, Number(options.startOffset || 0));
         const limit = 1000;
+        const allDrivers = [];
+        const seen = new Set();
+        let cursor = options.startAfter || null;
         let hasMore = true;
         let pagesProcessed = 0;
-        let lastKnownTotal = 0;
+        let firstTotal = null;
         const maxPages = options.maxPages === Infinity
             ? Infinity
             : Math.max(1, Number(options.maxPages || Infinity));
@@ -188,24 +193,25 @@ class YandexFleetApi {
         };
         fields.updated_at = true;
         if (options.includeAccount !== false) fields.account = ['balance'];
-        const parkQuery = { id: parkId };
-        if (Array.isArray(options.workStatuses) && options.workStatuses.length > 0) {
-            parkQuery.driver_profile = { work_status: options.workStatuses };
-        }
-        if (options.updatedFrom || options.updatedTo) {
-            parkQuery.updated_at = {};
-            if (options.updatedFrom) parkQuery.updated_at.from = options.updatedFrom;
-            if (options.updatedTo) parkQuery.updated_at.to = options.updatedTo;
-        }
+        const laterOf = (a, b) => (!a ? b : !b ? a : (Date.parse(a) >= Date.parse(b) ? a : b));
 
         while (hasMore) {
-            if (offset > 0) {
-                await sleep(1500); // 1.5s delay between pages to prevent 429
+            if (pagesProcessed > 0) await sleep(1500);
+            const parkQuery = { id: parkId };
+            if (Array.isArray(options.workStatuses) && options.workStatuses.length > 0) {
+                parkQuery.driver_profile = { work_status: options.workStatuses };
             }
+            const from = laterOf(options.updatedFrom || null, cursor);
+            if (from || options.updatedTo) {
+                parkQuery.updated_at = {};
+                if (from) parkQuery.updated_at.from = from;
+                if (options.updatedTo) parkQuery.updated_at.to = options.updatedTo;
+            }
+            const pageOffset = pagesProcessed * limit; // yalnızca log/geri uyumluluk için
+
             let response;
-            let pageSkipped = false;
             let pageAttempt = 0;
-            while (!response && !pageSkipped) {
+            while (!response) {
                 pageAttempt++;
                 try {
                     // Global throttle üzerinden geçir
@@ -214,69 +220,67 @@ class YandexFleetApi {
                         {
                             query: { park: parkQuery },
                             fields,
-                            sort_order: [{
-                                direction: 'asc',
-                                field: 'driver_profile.created_date'
-                            }],
+                            sort_order: [{ direction: 'asc', field: 'updated_at' }],
                             limit,
-                            offset
+                            offset: 0
                         }
                     ));
                 } catch (error) {
                     const isRateLimit = error.response?.status === 429 || String(error.message).includes('429');
-                    // Gerçek hata veya retry kapalı → yukarı fırlat (park yeniden denenir).
                     if (!isRateLimit || pageRetryDelayMs <= 0) throw error;
-                    // Sayfa deneme limiti doldu → SADECE bu sayfayı atla, sonraki sayfaya geç
-                    // (tüm park tıkanmasın; atlanan sayfa bir sonraki turda toplanır).
+                    // Zamana göre sayfalamada sayfa atlanamaz: deneme hakkı dolunca dur.
                     if (pageAttempt >= maxPageAttempts) {
-                        pageSkipped = true;
                         if (typeof options.onPageSkip === 'function') {
-                            options.onPageSkip({ offset, limit, attempts: pageAttempt, error });
+                            options.onPageSkip({ offset: pageOffset, limit, attempts: pageAttempt, error });
                         }
-                        break;
+                        return allDrivers;
                     }
-                    // Akıllı backoff: Retry-After'a uyar, yoksa üstel (sabit 5 dk kaldırıldı).
                     const waitMs = _computeProfileBackoffMs(error, pageAttempt);
                     if (options.deadlineAt && Date.now() + waitMs >= options.deadlineAt) throw error;
                     if (typeof options.onPageRetry === 'function') {
-                        options.onPageRetry({ offset, limit, attempt: pageAttempt, delayMs: waitMs, error });
+                        options.onPageRetry({ offset: pageOffset, limit, attempt: pageAttempt, delayMs: waitMs, error });
                     }
                     await sleep(waitMs);
                 }
             }
 
-            if (pageSkipped) {
-                if (lastKnownTotal && offset + limit >= lastKnownTotal) {
-                    hasMore = false;
-                } else {
-                    offset += limit;
-                }
-                continue;
-            }
-
             const data = response.data;
-            lastKnownTotal = data.total || lastKnownTotal;
             const drivers = data.driver_profiles || [];
-            allDrivers.push(...drivers);
+            if (firstTotal === null) firstTotal = data.total || drivers.length;
+            const fresh = drivers.filter(item => {
+                const id = (item.driver_profile || item).id;
+                if (!id || seen.has(id)) return false;
+                seen.add(id);
+                return true;
+            });
+            allDrivers.push(...fresh);
             pagesProcessed++;
+
+            const lastUpdated = drivers.length ? drivers[drivers.length - 1].updated_at : null;
+            // Tam sayfa geldi ama hiçbiri yeni değil: 1000+ kayıt aynı updated_at'te (pratikte olmaz).
+            const stuck = drivers.length >= limit && fresh.length === 0;
+            if (stuck) console.warn(`[YandexFleetApi] ${parkSource.label || parkId}: sayfalama ilerleyemedi (aynı updated_at).`);
+            const done = drivers.length < limit || !lastUpdated || stuck;
+
             if (typeof options.onPageComplete === 'function') {
                 await options.onPageComplete({
-                    offset,
-                    received: drivers.length,
-                    total: data.total || allDrivers.length,
-                    profiles: drivers
+                    offset: pageOffset,
+                    received: fresh.length,
+                    total: firstTotal,
+                    profiles: fresh,
+                    cursor: done ? null : lastUpdated,
+                    done
                 });
             }
 
             if (
-                offset + limit >= (data.total || 0) ||
-                drivers.length === 0 ||
+                done ||
                 pagesProcessed >= maxPages ||
                 (options.deadlineAt && Date.now() >= options.deadlineAt)
             ) {
                 hasMore = false;
             } else {
-                offset += limit;
+                cursor = lastUpdated;
             }
         }
 
