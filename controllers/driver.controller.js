@@ -135,6 +135,9 @@ exports.deleteBankAccount = async (req, res) => {
 
 exports.withdraw = async (req, res) => {
     let client;
+    // Banka reddedip tutar iade edilirse bekleme süresi eski haline döndürülür.
+    let cooldownSet = false;
+    let previousWithdrawAt = null;
     const driverId = req.sessionDriver.id;
     const grossAmount = Number(req.body?.amount);
     const parkPid = sessionParkPartnerId(req);
@@ -183,6 +186,8 @@ exports.withdraw = async (req, res) => {
         }
 
         await client.query(`UPDATE driver_profiles SET last_withdraw_at = NOW(), updated_at = NOW() WHERE driver_id = $1`, [driverId]);
+        previousWithdrawAt = profileRow.rows[0]?.last_withdraw_at || null;
+        cooldownSet = true;
         await client.query('COMMIT');
         client.release();
         client = null;
@@ -269,6 +274,11 @@ exports.withdraw = async (req, res) => {
 
     } catch (error) {
         if (client) { await client.query('ROLLBACK'); client.release(); }
+        if (error.bankRejected && error.refunded && cooldownSet) {
+            // Para çıkmadı ve kesinti iade edildi: sürücü 10 dakika beklemeden tekrar deneyebilir.
+            await db.query('UPDATE driver_profiles SET last_withdraw_at = $1 WHERE driver_id = $2', [previousWithdrawAt, driverId])
+                .catch(e => console.error('[DriverController] Bekleme süresi geri alınamadı:', e.message));
+        }
         withdrawalLogger.error('Para çekimi isteği başarısız', {
             provider: 'internal', operation: 'withdrawal', tx,
             driver: driverId, result: 'failed', reason: error.message,

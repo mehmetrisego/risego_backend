@@ -15,6 +15,7 @@ const db = require('../db');
 const yandexFleetApi = require('./yandexFleetApi');
 const { createLogger, maskId } = require('./logger');
 const ziraat = require('./ziraatService');
+const ziraatAlert = require('./ziraatAlertService');
 
 const paymentLogger = createLogger('WITHDRAWAL', { service: 'payment-service' });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -606,6 +607,8 @@ async function sendViaZiraat({ driverId, fullName, ibanClean, numAmount, yandexD
         provider: 'Ziraat', operation: 'create-transfer', tx, driver: driverId,
         result: 'failed', bankCode: sent.code, reason: sent.message, durationMs: Date.now() - startedAt
     });
+    // Yetersiz bakiye (kod 25): yöneticilere SMS. Sürücünün cevabını bekletmez.
+    void ziraatAlert.notifyIfInsufficientBalance({ code: sent.code, amount: numAmount, tx }).catch(() => {});
     // module.exports üzerinden: testte iade çağrısı izlenebilir.
     const refunded = await module.exports.refundYandexAfterBankFailure({ driverId, yandexDeductAmount, parkPartnerId, tx });
     await savePaymentLog({
@@ -613,9 +616,14 @@ async function sendViaZiraat({ driverId, fullName, ibanClean, numAmount, yandexD
         errorMessage: `Ziraat reddetti (kod ${sent.code}): ${sent.message}${refunded ? '' : ' | KRİTİK — YANDEX İADESİ BAŞARISIZ'}`
     });
     await saveZiraatFields(tx, { errorCode: sent.code, statusCode: ziraat.statusCode(st.code) });
-    throw new Error(refunded
-        ? 'Banka transferi gerçekleştirilemedi; tutar Yandex bakiyenize iade edildi.'
-        : 'Banka transferi gerçekleştirilemedi; iade işlemi inceleniyor.');
+    // Sürücüye bankanın mesajı gösterilmez (ör. "Hesap bakiyesi yetersiz"); ayrıntı admin panelindedir.
+    const rejection = new Error(refunded
+        ? 'Çekiminiz şu anda gerçekleştirilemedi; tutar Yandex bakiyenize iade edildi. Lütfen daha sonra tekrar deneyin.'
+        : 'Çekiminiz şu anda gerçekleştirilemedi; tutarın bakiyenize iadesi inceleniyor.');
+    rejection.bankRejected = true;
+    rejection.refunded = refunded;
+    rejection.bankCode = sent.code;
+    throw rejection;
 }
 
 async function sendPayment({

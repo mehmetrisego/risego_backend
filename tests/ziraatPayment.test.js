@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const db = require('../db');
 const ziraat = require('../services/ziraatService');
 const paymentService = require('../services/paymentService');
+const ziraatAlert = require('../services/ziraatAlertService');
 const { sendViaZiraat } = paymentService._test;
 
 const ctx = {
@@ -20,13 +21,15 @@ function stub(t, { send, statuses = [] }) {
   t.mock.method(ziraat, 'sendTransfer', async () => { calls.sends++; if (send instanceof Error) throw send; return send; });
   t.mock.method(ziraat, 'queryTransfer', async () => { const s = statuses[Math.min(calls.queries, statuses.length - 1)]; calls.queries++; if (s instanceof Error) throw s; return s; });
   t.mock.method(paymentService, 'refundYandexAfterBankFailure', async () => { calls.refunds++; return true; });
+  calls.alerts = [];
+  t.mock.method(ziraatAlert, 'notifyIfInsufficientBalance', async (a) => { calls.alerts.push(a); return { sent: true }; });
   calls.statusWrites = () => calls.sql.map(c => c.params).filter(p => Array.isArray(p)).map(p => p.find(v => ['pending_bank', 'bank_unknown', 'refunded', 'error', 'success'].includes(v))).filter(Boolean);
   return calls;
 }
 const paid = { state: 'paid', code: 0, dekontNo: 'D1', muhasebeRef: 'M1', message: 'FAST işlemi gerçekleştirildi.' };
 const none = { state: 'not_found', code: 23, message: 'Kayıt bulunamadı' };
 const accepted = { accepted: true, code: 0, message: 'İşleminiz FAST olarak kayda alındı.', dekontNo: 'D1', sorguNo: 'S1', transferType: 'F' };
-const rejected = { accepted: false, code: 7, message: 'Yetersiz bakiye' };
+const rejected = { accepted: false, code: 25, message: 'Hesap bakiyesi yetersiz olduğu için Eft yapılamaz.' };
 
 test('kabul + FAST gerceklesti: once bankada bekliyor, sonra basarili; iade yok, tek gonderim', async (t) => {
   const c = stub(t, { send: accepted, statuses: [paid] });
@@ -52,11 +55,28 @@ test('gonderim cevapsiz (zaman asimi): belirsiz, iade ve tekrar YOK', async (t) 
   assert.ok(c.statusWrites().includes('bank_unknown'));
 });
 
-test('banka reddetti ve kayit yok: Yandex iadesi yapilir', async (t) => {
+test('yetersiz bakiye reddi ve kayit yok: Yandex iadesi, SMS, surucuye banka mesaji gosterilmez', async (t) => {
   const c = stub(t, { send: rejected, statuses: [none] });
-  await assert.rejects(sendViaZiraat(ctx), /iade edildi/);
+  await assert.rejects(sendViaZiraat(ctx), (e) => {
+    assert.match(e.message, /iade edildi/);
+    assert.doesNotMatch(e.message, /bakiyesi yetersiz|Eft/i);
+    assert.equal(e.bankRejected, true);
+    assert.equal(e.refunded, true);
+    assert.equal(e.bankCode, 25);
+    return true;
+  });
   assert.equal(c.refunds, 1);
   assert.ok(c.statusWrites().includes('refunded'));
+  assert.equal(c.alerts.length, 1);
+  assert.equal(c.alerts[0].code, 25);
+  // Admin icin teknik not kayda yazilir
+  assert.ok(c.sql.some(x => Array.isArray(x.params) && x.params.some(v => typeof v === 'string' && /kod 25/.test(v))));
+});
+
+test('cevapsiz gonderimde SMS de gitmez', async (t) => {
+  const c = stub(t, { send: new Error('timeout'), statuses: [none] });
+  await assert.rejects(sendViaZiraat(ctx), /sonucu belirsiz/);
+  assert.equal(c.alerts.length, 0);
 });
 
 test('banka reddetti ama bankada kayit var ya da sorgu basarisiz: belirsiz, iade YOK', async (t) => {
