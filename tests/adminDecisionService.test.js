@@ -38,3 +38,17 @@ test('no transfer at bank (or returned): a new transfer is created for the net a
         assert.deepEqual({ allowed: o.send.allowed, mode: o.send.mode, amount: o.send.amount }, { allowed: true, mode: 'create', amount: 1879.12 }, bankState);
     }
 });
+
+test('Ziraat etkinken yeni transfer Ziraat ile, ayni Uption transferini onaylama Uption ile yapilir', () => {
+    const { sendProvider } = require('../services/adminDecisionService');
+    const keep = process.env.BANK_PROVIDER;
+    try {
+        process.env.BANK_PROVIDER = 'ziraat';
+        assert.equal(sendProvider('create'), 'ziraat');
+        assert.equal(sendProvider('confirm'), 'upt');
+        delete process.env.BANK_PROVIDER;
+        assert.equal(sendProvider('create'), 'upt');
+    } finally {
+        if (keep === undefined) delete process.env.BANK_PROVIDER; else process.env.BANK_PROVIDER = keep;
+    }
+});

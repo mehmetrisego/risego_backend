@@ -34,12 +34,14 @@ const retryDueSql = `COALESCE(bank_started_at, created_at) + make_interval(mins 
     WHEN 0 THEN ${RETRY_OFFSETS_MIN[0]} WHEN 1 THEN ${RETRY_OFFSETS_MIN[1]} ELSE ${RETRY_OFFSETS_MIN[2]} END)) <= NOW()`;
 
 // TR000'da (onay bekleyen), sonucu hiç bilinmeyen ya da banka adımı yarıda kalmış kayıtlar.
+// Yalnızca Uption kayıtları; Ziraat kayıtlarını ziraatStatusService izler.
 // bank_starting: istek bankaya gitmiş ama sonuç kaydedilememiş (ör. sunucu yeniden başladı).
 // Devam eden bir çekimin üstüne gelmemek için en az 5 dk bekletilir.
 const ACTIVE_STATUSES = `('bank_unknown', 'pending_bank', 'bank_starting')`;
 const RETRYABLE_SQL = `status IN ${ACTIVE_STATUSES}
     AND (status IN ('bank_unknown', 'bank_starting') OR bank_status_code = 'TR000')
     AND (status <> 'bank_starting' OR COALESCE(bank_started_at, created_at) < NOW() - INTERVAL '5 minutes')
+    AND COALESCE(bank_provider, 'upt') = 'upt'
     AND created_at >= $1::timestamptz`;
 
 async function saveBankRef(id, q) {

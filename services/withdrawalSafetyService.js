@@ -18,7 +18,9 @@ function observeBalance(state, balance, observedAt, parks) {
     }
 }
 
-function createSafetyService({ settings, upt, parkIds, now = Date.now }) {
+// balanceDisabled(): banka bakiyesi sorgulanamıyorsa (Ziraat) bakiye kontrolleri tamamen devre dışı.
+// Elle kapatılan şehirler her durumda geçerlidir.
+function createSafetyService({ settings, upt, parkIds, now = Date.now, balanceDisabled = () => false }) {
     let cached, pending;
     async function balanceSample(force) {
         if (pending) return pending;
@@ -39,6 +41,7 @@ function createSafetyService({ settings, upt, parkIds, now = Date.now }) {
         finally { pending = null; }
     }
     async function checkBalance(force = false) {
+        if (balanceDisabled()) return { result: { success: false, disabled: true, error: null }, state: await settings.read() };
         const sample = await balanceSample(force);
         const state = await settings.update(state => observeBalance(state, sample.balance, sample.observedAt, parkIds()));
         return { result: sample.result, state };
@@ -46,7 +49,7 @@ function createSafetyService({ settings, upt, parkIds, now = Date.now }) {
     async function assertAllowed(parkId) {
         // Check persisted closures first; closed cities don't generate bank traffic.
         let state = await settings.read();
-        if (!state.cities.includes(parkId)) state = (await checkBalance()).state;
+        if (!state.cities.includes(parkId) && !balanceDisabled()) state = (await checkBalance()).state;
         if (state.cities.includes(parkId)) {
             const error = new Error('Para çekme işlemleri bulunduğunuz şehir için askıya alınmıştır. Yönetici onayı bekleniyor.');
             error.status = 503;
@@ -60,6 +63,8 @@ function createSafetyService({ settings, upt, parkIds, now = Date.now }) {
         if (!Number.isFinite(need) || need <= 0) {
             const error = new Error('Gecersiz tutar.'); error.status = 400; throw error;
         }
+        // Ziraat'te bakiye sorgusu yok: bakiye yetmezse banka reddeder ve kesinti Yandex'e iade edilir.
+        if (balanceDisabled()) return { pool: null };
         let sample;
         try {
             sample = await balanceSample(true); // taze (force) havuz bakiyesi
@@ -94,6 +99,7 @@ function createSafetyService({ settings, upt, parkIds, now = Date.now }) {
 const service = createSafetyService({
     settings: require('../db/withdrawalSettings'),
     upt: require('./uptService'),
-    parkIds: () => require('../config').getYandexParkSources().map(p => p.partnerId)
+    parkIds: () => require('../config').getYandexParkSources().map(p => p.partnerId),
+    balanceDisabled: () => require('./ziraatService').isActive()
 });
 module.exports = { ...service, createSafetyService, observeBalance, THRESHOLD };

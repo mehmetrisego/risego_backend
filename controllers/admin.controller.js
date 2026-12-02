@@ -81,6 +81,8 @@ exports.deleteCampaign = async (req, res) => {
 exports.getUptBalance = async (req, res) => {
     try {
         const { result } = await withdrawalSafety.checkBalance();
+        // Ziraat'te bakiye sorgusu yok: panel bakiye göstergesini gizler.
+        if (result.disabled) return res.json({ success: true, disabled: true });
         res.json({ success: result.success, tryBalanceRaw: result.tryBalanceRaw, balances: result.balances, error: result.error || null });
     } catch (err) {
         console.error('[AdminController] UPT bakiye hatası:', err.message);
@@ -352,6 +354,48 @@ exports.getPaymentDecision = async (req, res) => {
     } catch (err) {
         console.error('[AdminController] Karar bilgisi hatası:', err.message);
         res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Karar bilgisi alınamadı.' });
+    }
+};
+
+// ─── Ziraat dekontu (yalnızca başarılı Ziraat kayıtları) ────────────────────
+const RECEIPT_TTL_MS = 10 * 60 * 1000;
+const receiptCache = new Map();
+
+exports.getPaymentReceipt = async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1) return res.status(400).json({ success: false, message: 'Geçersiz işlem numarası.' });
+    try {
+        const row = (await db.query(
+            `SELECT id, status, bank_provider, bank_dekont_no, transaction_id, upt_correspondent_ref, admin_decision
+               FROM payment_logs WHERE id = $1`, [id])).rows[0];
+        if (!row) return res.status(404).json({ success: false, message: 'İşlem bulunamadı.' });
+        if (row.bank_provider !== 'ziraat') {
+            return res.status(409).json({ success: false, message: 'Bu işlem Ziraat ile gönderilmedi; dekont yok.' });
+        }
+        if (!(row.status === 'success' || (row.status === 'admin_resolved' && row.admin_decision === 'send'))) {
+            return res.status(409).json({ success: false, message: 'Dekont yalnızca başarılı işlemler için alınabilir.' });
+        }
+        let hit = receiptCache.get(id);
+        if (!hit || Date.now() > hit.expires) {
+            const r = await require('../services/ziraatService').getReceipt(row.upt_correspondent_ref || row.transaction_id);
+            if (!r.ok) {
+                return res.status(502).json({ success: false, message: `Banka dekontu veremedi${r.message ? `: ${r.message}` : ''}. Birkaç dakika sonra tekrar deneyin.` });
+            }
+            hit = { pdf: Buffer.from(r.pdfBase64, 'base64'), dekontNo: r.dekontNo || row.bank_dekont_no || `islem-${id}`, expires: Date.now() + RECEIPT_TTL_MS };
+            receiptCache.set(id, hit);
+            if (receiptCache.size > 30) receiptCache.delete(receiptCache.keys().next().value);
+        }
+        const fileName = String(hit.dekontNo).replace(/[^A-Za-z0-9_-]/g, '') || `islem-${id}`;
+        res.set({
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': `inline; filename="${fileName}.pdf"`,
+            'Cache-Control': 'private, no-store',
+            'X-Receipt-Name': `${fileName}.pdf`
+        });
+        res.send(hit.pdf);
+    } catch (err) {
+        console.error('[AdminController] Dekont hatası:', err.message);
+        res.status(err.status || 502).json({ success: false, message: 'Dekont bankadan alınamadı. Birkaç dakika sonra tekrar deneyin.' });
     }
 };
 

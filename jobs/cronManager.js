@@ -3,6 +3,7 @@ const withdrawalSafety = require('../services/withdrawalSafetyService');
 const leaderboardService = require('../services/leaderboardService');
 const uptStatusService   = require('../services/uptStatusService');
 const bankRetryService   = require('../services/bankRetryService');
+const ziraatStatusService = require('../services/ziraatStatusService');
 const driverProfileSyncService = require('../services/driverProfileSyncService');
 const yandexTransactionReconciliationService = require('../services/yandexTransactionReconciliationService');
 
@@ -119,6 +120,12 @@ function startAllCrons() {
         void bankRetryService.runBankRetries();
     }, 60 * 1000);
 
+    // 2e. Ziraat ile gönderilen çekimlerin takibi: kesinleştirme, belirsiz sonuç, geri dönen transfer (her 1 dk)
+    if (global._ziraatStatusCron) clearInterval(global._ziraatStatusCron);
+    global._ziraatStatusCron = setInterval(() => {
+        void ziraatStatusService.runZiraatChecks();
+    }, 60 * 1000);
+
     // 2c. Gündüz periyodik delta — eksik kalan yolculukları gün içinde telafi eder;
     // resumable (DB watermark'ından devam eder), bakım penceresinde atlanır.
     if (_deltaCron) clearInterval(_deltaCron);
@@ -159,6 +166,10 @@ function stopAllCrons() {
     if (global._reconcileFastCron) {
         clearInterval(global._reconcileFastCron);
         global._reconcileFastCron = null;
+    }
+    // Kapanışta yeni banka adımı başlatan işler de durur.
+    for (const key of ['_bankRetryCron', '_ziraatStatusCron']) {
+        if (global[key]) { clearInterval(global[key]); global[key] = null; }
     }
     if (_deltaCron) {
         clearInterval(_deltaCron);
