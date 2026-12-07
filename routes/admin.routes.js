@@ -31,7 +31,6 @@ router.get('/leaderboard/status', adminController.getLeaderboardStatus);
 
 router.get('/payment-logs', adminController.getPaymentLogs);
 router.get('/payment-logs/:id/decision', adminController.getPaymentDecision);
-router.get('/payment-logs/:id/receipt', adminController.getPaymentReceipt);
 router.post('/payment-logs/:id/decision', express.json(), adminController.decidePayment);
 
 // Sürücü Banka Hesapları

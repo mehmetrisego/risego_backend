@@ -19,6 +19,12 @@ const { sessionParkPartnerId } = require('../middlewares/auth.middleware');
 
 const WITHDRAW_FEE_TL = 4;
 const WITHDRAW_COOLDOWN_MS = 10 * 60 * 1000;
+// Surucu basina limitler (talep edilen brut tutar, ucret dahil). Gun: Turkiye saatiyle takvim gunu.
+const WITHDRAW_SINGLE_LIMIT_TL = 30000;
+const WITHDRAW_DAILY_LIMIT_TL = 50000;
+// Parasi cikmamis ya da geri donmus kayitlar gunluk toplama sayilmaz.
+const DAILY_LIMIT_EXCLUDED_STATUSES = ['refunded', 'yandex_failed', 'bank_returned', 'failed', 'error'];
+const formatTL = (v) => Number(v).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const withdrawalLogger = createLogger('WITHDRAWAL', { service: 'withdrawal-controller' });
 
 function parkName(partnerId) {
@@ -135,9 +141,6 @@ exports.deleteBankAccount = async (req, res) => {
 
 exports.withdraw = async (req, res) => {
     let client;
-    // Banka reddedip tutar iade edilirse bekleme süresi eski haline döndürülür.
-    let cooldownSet = false;
-    let previousWithdrawAt = null;
     const driverId = req.sessionDriver.id;
     const grossAmount = Number(req.body?.amount);
     const parkPid = sessionParkPartnerId(req);
@@ -155,6 +158,7 @@ exports.withdraw = async (req, res) => {
 
         if (isNaN(grossAmount) || grossAmount <= 0) return res.status(400).json({ success: false, message: 'Geçerli bir tutar giriniz.' });
         if (grossAmount <= WITHDRAW_FEE_TL) return res.status(400).json({ success: false, message: `Çekim tutarı en az ${WITHDRAW_FEE_TL + 0.01} TL olmalıdır (${WITHDRAW_FEE_TL} TL çekim ücreti alınmaktadır).` });
+        if (grossAmount > WITHDRAW_SINGLE_LIMIT_TL) return res.status(400).json({ success: false, message: `Tek seferde en fazla ${formatTL(WITHDRAW_SINGLE_LIMIT_TL)} TL çekebilirsiniz.` });
 
         try { await withdrawalSafety.assertAllowed(parkPid); }
         catch (err) { return res.status(503).json({ success: false, message: err.message }); }
@@ -185,9 +189,28 @@ exports.withdraw = async (req, res) => {
             }
         }
 
+        // Gunluk limit: satir kilidi (FOR UPDATE) altinda hesaplanir, ayni anda gelen istekler siraya girer.
+        const dailyRow = await client.query(
+            `SELECT COALESCE(SUM(COALESCE(gross_amount, amount + COALESCE(fee, 0))), 0) AS total
+               FROM payment_logs
+              WHERE driver_id = $1
+                AND created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Europe/Istanbul') AT TIME ZONE 'Europe/Istanbul')
+                AND status <> ALL($2::text[])`,
+            [driverId, DAILY_LIMIT_EXCLUDED_STATUSES]
+        );
+        const dailyUsed = Number(dailyRow.rows[0]?.total || 0);
+        if (dailyUsed + grossAmount > WITHDRAW_DAILY_LIMIT_TL + 0.001) {
+            await client.query('ROLLBACK');
+            client.release();
+            client = null;
+            const left = Math.max(0, WITHDRAW_DAILY_LIMIT_TL - dailyUsed);
+            const message = left > WITHDRAW_FEE_TL
+                ? `Günlük çekim limitiniz ${formatTL(WITHDRAW_DAILY_LIMIT_TL)} TL. Bugün en fazla ${formatTL(left)} TL daha çekebilirsiniz.`
+                : `Günlük çekim limitiniz (${formatTL(WITHDRAW_DAILY_LIMIT_TL)} TL) doldu. Yarın tekrar çekim yapabilirsiniz.`;
+            return res.status(400).json({ success: false, message });
+        }
+
         await client.query(`UPDATE driver_profiles SET last_withdraw_at = NOW(), updated_at = NOW() WHERE driver_id = $1`, [driverId]);
-        previousWithdrawAt = profileRow.rows[0]?.last_withdraw_at || null;
-        cooldownSet = true;
         await client.query('COMMIT');
         client.release();
         client = null;
@@ -274,11 +297,6 @@ exports.withdraw = async (req, res) => {
 
     } catch (error) {
         if (client) { await client.query('ROLLBACK'); client.release(); }
-        if (error.bankRejected && error.refunded && cooldownSet) {
-            // Para çıkmadı ve kesinti iade edildi: sürücü 10 dakika beklemeden tekrar deneyebilir.
-            await db.query('UPDATE driver_profiles SET last_withdraw_at = $1 WHERE driver_id = $2', [previousWithdrawAt, driverId])
-                .catch(e => console.error('[DriverController] Bekleme süresi geri alınamadı:', e.message));
-        }
         withdrawalLogger.error('Para çekimi isteği başarısız', {
             provider: 'internal', operation: 'withdrawal', tx,
             driver: driverId, result: 'failed', reason: error.message,

@@ -14,8 +14,6 @@ const config = require('../config');
 const db = require('../db');
 const yandexFleetApi = require('./yandexFleetApi');
 const { createLogger, maskId } = require('./logger');
-const ziraat = require('./ziraatService');
-const ziraatAlert = require('./ziraatAlertService');
 
 const paymentLogger = createLogger('WITHDRAWAL', { service: 'payment-service' });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -320,19 +318,19 @@ async function postSoap(soapAction, xmlBody, options = {}) {
     throw error;
 }
 
-async function claimBankTransfer(transactionId, bankProvider = 'upt') {
+async function claimBankTransfer(transactionId) {
     // V2 eski akışta Yandex ön-kayıt satırı bulunmuyor. V3'te tek yürütücü şarttır.
     if (!usesYandexV3() || !db.isConfigured()) return true;
     const result = await db.query(
         `UPDATE payment_logs
          SET status = 'bank_starting', bank_started_at = NOW(),
-             upt_correspondent_ref = $1, bank_provider = $2, updated_at = NOW()
+             upt_correspondent_ref = $1, updated_at = NOW()
          WHERE transaction_id = $1
            AND status = 'yandex_pending'
            AND yandex_status = 'success'
            AND tu_ref_number IS NULL
          RETURNING id`,
-        [transactionId, bankProvider]
+        [transactionId]
     );
     return result.rowCount === 1;
 }
@@ -484,148 +482,6 @@ async function waitForBankOps(timeoutMs = 45000) {
     return activeBankOps;
 }
 
-// ─── Ziraat NKY (BANK_PROVIDER=ziraat) ──────────────────────────────────────
-
-async function withBankOp(fn) {
-    activeBankOps++;
-    try { return await fn(); } finally { activeBankOps--; }
-}
-
-async function saveZiraatFields(transactionId, f = {}) {
-    if (!db.isConfigured() || !transactionId) return;
-    await db.query(
-        `UPDATE payment_logs
-            SET bank_provider = 'ziraat',
-                bank_dekont_no = COALESCE($2::varchar, bank_dekont_no),
-                bank_sorgu_no = COALESCE($3::varchar, bank_sorgu_no),
-                bank_transfer_type = COALESCE($4::varchar, bank_transfer_type),
-                bank_muhasebe_ref = COALESCE($5::varchar, bank_muhasebe_ref),
-                bank_error_code = COALESCE($6::varchar, bank_error_code),
-                bank_status_code = COALESCE($7::varchar, bank_status_code),
-                bank_status_checked_at = CASE WHEN $7::varchar IS NULL THEN bank_status_checked_at ELSE NOW() END,
-                upt_correspondent_ref = COALESCE(upt_correspondent_ref, $1),
-                updated_at = NOW()
-          WHERE transaction_id = $1`,
-        [transactionId, f.dekontNo || null, f.sorguNo || null, f.transferType || null, f.muhasebeRef || null,
-            f.errorCode == null ? null : String(f.errorCode), f.statusCode || null]
-    );
-}
-
-/** Banka transferinin gerçekleşmediği KESİN olduğunda Yandex kesintisini geri yükler. */
-async function refundYandexAfterBankFailure({ driverId, yandexDeductAmount, parkPartnerId, tx, description }) {
-    const token = stableIdempotencyToken('payment-failure-refund', tx);
-    for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-            await deductYandexBalance(driverId, Number(yandexDeductAmount), parkPartnerId,
-                description || 'İADE: Banka transferi gerçekleşmedi', { tx, idempotencyToken: token });
-            paymentLogger.info('Yandex iadesi tamamlandı', {
-                provider: 'Yandex-Fleet', operation: 'refund-balance', tx, driver: driverId, result: 'success', attempt
-            });
-            return true;
-        } catch (refundErr) {
-            paymentLogger.error('Yandex iade denemesi başarısız', {
-                provider: 'Yandex-Fleet', operation: 'refund-balance', tx, driver: driverId,
-                result: 'failed', attempt: `${attempt}/3`, reason: refundErr.message
-            }, refundErr);
-            if (attempt < 3) await sleep(2000);
-        }
-    }
-    paymentLogger.error('KRİTİK: Yandex iadesi başarısız; manuel müdahale gerekiyor', {
-        provider: 'Yandex-Fleet', operation: 'refund-balance', tx, driver: driverId, result: 'manual_action_required', attempts: 3
-    }, null, { dedupe: false });
-    return false;
-}
-
-async function markZiraatUnknown(base, err, errorCode) {
-    await savePaymentLog({ ...base, status: 'bank_unknown', errorMessage: err.message });
-    await saveZiraatFields(base.transactionId, { errorCode: errorCode ?? null });
-    paymentLogger.error('KRİTİK: Ziraat sonucu belirsiz; otomatik tekrar ve Yandex iadesi yapılmadı', {
-        provider: 'Ziraat', operation: 'create-transfer', tx: base.transactionId, driver: base.driverId,
-        result: 'manual_reconciliation_required', correspondentRef: base.transactionId, reason: err.message
-    }, err, { dedupe: false });
-    throw new Error('Banka transferi sonucu belirsiz. İşlem güvenli şekilde incelemeye alındı.');
-}
-
-/**
- * Banka adımı (Ziraat). Kurallar:
- *  - EftYapV2 tek deneme; cevap yoksa sonuç belirsizdir (bank_unknown), tekrar ve iade YOK.
- *  - Banka reddederse önce durum sorgusuyla "bankada yok" (kod 23) doğrulanır; ancak o zaman iade edilir.
- */
-async function sendViaZiraat({ driverId, fullName, ibanClean, numAmount, yandexDeductAmount, parkPartnerId, tx, startedAt }) {
-    const base = {
-        driverId, beneficiaryName: fullName, beneficiaryIban: ibanClean, amount: numAmount,
-        grossAmount: yandexDeductAmount, parkPartnerId, transactionId: tx
-    };
-    paymentLogger.info('Banka transferi başlatıldı', {
-        provider: 'Ziraat', operation: 'create-transfer', tx, driver: driverId, amount: numAmount, currency: 'TRY'
-    });
-
-    let sent;
-    try {
-        sent = await ziraat.sendTransfer({ ref: tx, iban: ibanClean, name: fullName, amount: numAmount });
-    } catch (err) {
-        return markZiraatUnknown(base, err);
-    }
-
-    if (sent.accepted) {
-        await savePaymentLog({ ...base, status: 'pending_bank' });
-        await saveZiraatFields(tx, { dekontNo: sent.dekontNo, sorguNo: sent.sorguNo, transferType: sent.transferType, errorCode: sent.code });
-        let finalStatus = 'pending_bank';
-        try {
-            // FAST genellikle saniyeler içinde gerçekleşir; olmazsa durum takibi kesinleştirir.
-            await sleep(1500);
-            const st = await ziraat.queryTransfer(tx);
-            await saveZiraatFields(tx, { dekontNo: st.dekontNo, muhasebeRef: st.muhasebeRef, statusCode: ziraat.statusCode(st.code) });
-            if (st.state === 'paid') {
-                await db.query(
-                    `UPDATE payment_logs SET status = 'success', updated_at = NOW() WHERE transaction_id = $1 AND status = 'pending_bank'`,
-                    [tx]
-                );
-                finalStatus = 'success';
-            }
-        } catch (e) {
-            paymentLogger.warn('Ziraat ilk durum sorgusu yapılamadı; takipte kesinleşecek', {
-                provider: 'Ziraat', operation: 'query-transfer-status', tx, reason: e.message
-            });
-        }
-        paymentLogger.info('Para çekimi bankaya iletildi', {
-            provider: 'Ziraat', operation: 'create-transfer', tx, driver: driverId,
-            bankRef: sent.dekontNo, transferType: ziraat.transferTypeLabel(sent.transferType),
-            amount: numAmount, currency: 'TRY', result: finalStatus, durationMs: Date.now() - startedAt
-        });
-        return { success: true, transactionId: tx, bankRef: sent.dekontNo, status: finalStatus };
-    }
-
-    // Banka reddetti. Para çıkmadığı ancak durum sorgusu "kayıt yok" derse kesindir.
-    let st = null;
-    try { st = await ziraat.queryTransfer(tx); } catch (e) { st = null; }
-    if (!st || st.state !== 'not_found') {
-        return markZiraatUnknown(base, new Error(
-            `Banka reddetti (kod ${sent.code}: ${sent.message}) ama durum doğrulanamadı${st ? ` (${st.state})` : ''}`), sent.code);
-    }
-    paymentLogger.error('Banka transferi reddedildi; Yandex iadesi başlatıldı', {
-        provider: 'Ziraat', operation: 'create-transfer', tx, driver: driverId,
-        result: 'failed', bankCode: sent.code, reason: sent.message, durationMs: Date.now() - startedAt
-    });
-    // Yetersiz bakiye (kod 25): yöneticilere SMS. Sürücünün cevabını bekletmez.
-    void ziraatAlert.notifyIfInsufficientBalance({ code: sent.code, amount: numAmount, tx }).catch(() => {});
-    // module.exports üzerinden: testte iade çağrısı izlenebilir.
-    const refunded = await module.exports.refundYandexAfterBankFailure({ driverId, yandexDeductAmount, parkPartnerId, tx });
-    await savePaymentLog({
-        ...base, status: refunded ? 'refunded' : 'error',
-        errorMessage: `Ziraat reddetti (kod ${sent.code}): ${sent.message}${refunded ? '' : ' | KRİTİK — YANDEX İADESİ BAŞARISIZ'}`
-    });
-    await saveZiraatFields(tx, { errorCode: sent.code, statusCode: ziraat.statusCode(st.code) });
-    // Sürücüye bankanın mesajı gösterilmez (ör. "Hesap bakiyesi yetersiz"); ayrıntı admin panelindedir.
-    const rejection = new Error(refunded
-        ? 'Çekiminiz şu anda gerçekleştirilemedi; tutar Yandex bakiyenize iade edildi. Lütfen daha sonra tekrar deneyin.'
-        : 'Çekiminiz şu anda gerçekleştirilemedi; tutarın bakiyenize iadesi inceleniyor.');
-    rejection.bankRejected = true;
-    rejection.refunded = refunded;
-    rejection.bankCode = sent.code;
-    throw rejection;
-}
-
 async function sendPayment({
     driverId, beneficiaryName, beneficiarySurname, beneficiaryIban, amount, yandexAmount,
     parkPartnerId, transactionId, skipYandex = false, idempotencyToken
@@ -647,9 +503,6 @@ async function sendPayment({
         error.status = 503;
         throw error;
     }
-    // Banka sağlayıcısı Yandex kesintisinden ÖNCE belirlenir; Ziraat yapılandırılmamışsa bakiyeye dokunulmaz.
-    const bankProvider = ziraat.isActive() ? 'ziraat' : 'upt';
-    if (bankProvider === 'ziraat') ziraat.assertConfigured();
     const tx = transactionId || `wd_${crypto.randomBytes(6).toString('hex')}`;
     const yandexIdempotencyToken = idempotencyToken || crypto.randomBytes(16).toString('hex');
     const yandexRequestedAmount = String(-Number(yandexDeductAmount));
@@ -702,7 +555,7 @@ async function sendPayment({
         }
     }
 
-    const bankClaimed = await claimBankTransfer(tx, bankProvider);
+    const bankClaimed = await claimBankTransfer(tx);
     if (!bankClaimed) {
         paymentLogger.warn('UPT transferi başka bir yürütücü tarafından sahiplenildi', {
             provider: 'internal', operation: 'claim-bank-transfer', tx,
@@ -712,16 +565,6 @@ async function sendPayment({
     }
 
     activeBankOps++; // güvenli kapanış bu banka işleminin bitmesini bekler
-    if (bankProvider === 'ziraat') {
-        try {
-            return await sendViaZiraat({
-                driverId, fullName: `${beneficiaryName.trim()} ${beneficiarySurname.trim()}`, ibanClean, numAmount,
-                yandexDeductAmount, parkPartnerId, tx, startedAt
-            });
-        } finally {
-            activeBankOps--;
-        }
-    }
     // ── 3. ADIM: CorpSendRequest (Uption) ───────────────────────────────
     let tuRefNumber = null;
     try {
@@ -890,8 +733,5 @@ module.exports = {
     waitForBankOps,
     deductYandexBalance,
     claimBankTransfer,
-    withBankOp,
-    saveZiraatFields,
-    refundYandexAfterBankFailure,
-    _test: { buildSendRequestXml, stableIdempotencyToken, sendViaZiraat }
+    _test: { buildSendRequestXml, stableIdempotencyToken }
 };

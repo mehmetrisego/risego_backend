@@ -19,12 +19,7 @@ async function getDriverPaymentLogs(driverId, limit = 50) {
                 amount, 
                 gross_amount, 
                 status, 
-                -- Ziraat reddinde bankanın mesajı (ör. "Hesap bakiyesi yetersiz") sürücüye gösterilmez.
-                CASE WHEN bank_provider = 'ziraat' AND status = 'refunded'
-                          THEN 'Banka transferi gerçekleştirilemedi; tutar bakiyenize iade edildi.'
-                     WHEN bank_provider = 'ziraat' AND status = 'error'
-                          THEN 'Banka transferi gerçekleştirilemedi; iade işlemi inceleniyor.'
-                     ELSE error_message END AS error_message,
+                error_message, 
                 bank_status_code,
                 admin_decision,
                 created_at,
