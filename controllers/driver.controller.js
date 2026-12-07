@@ -17,7 +17,7 @@ const { createLogger } = require('../services/logger');
 
 const { sessionParkPartnerId } = require('../middlewares/auth.middleware');
 
-const WITHDRAW_FEE_TL = 4;
+const WITHDRAW_FEE_TL = 5;
 const WITHDRAW_COOLDOWN_MS = 10 * 60 * 1000;
 // Surucu basina limitler (talep edilen brut tutar, ucret dahil). Gun: Turkiye saatiyle takvim gunu.
 const WITHDRAW_SINGLE_LIMIT_TL = 30000;
