@@ -48,32 +48,19 @@ function formatPhoneForNetgsm(phone) {
  * @param {string} message - OTP mesajı (max 160 karakter)
  * @returns {Promise<{success: boolean, jobId?: string, error?: string}>}
  */
-async function sendOtpSms(phone, message) {
+// OTP servisi cevap vermezse (zaman asimi, ag hatasi, 5xx, code 100) normal SMS paketinden gonderilir.
+// Kalici hatalarda (sifre, baslik, mesaj, numara, limit) yedege gecilmez: ayni hata orada da olur.
+const FALLBACK_ENDPOINT = '/sms/rest/v2/send';
+const TRANSIENT_CODES = new Set(['100']);
+
+function isTransient(result) {
+    return result.transient === true;
+}
+
+async function postNetgsm(endpoint, payload, label) {
     const netgsm = config.netgsm;
-    if (!netgsm?.username || !netgsm?.usercode || !netgsm?.msgheader) {
-        console.error('[NetGSM] Konfigürasyon eksik. .env dosyasında NETGSM_USERNAME, NETGSM_USERCODE, NETGSM_MSGHEADER tanımlı olmalı.');
-        return { success: false, error: 'SMS servisi yapılandırılmamış.' };
-    }
-
-    const formattedPhone = formatPhoneForNetgsm(phone);
-    if (formattedPhone.length < 10 || !formattedPhone.startsWith('5')) {
-        console.error('[NetGSM] Geçersiz telefon formatı:', phone);
-        return { success: false, error: 'Geçersiz telefon numarası.' };
-    }
-
-    if (!message || message.length > 160) {
-        return { success: false, error: 'Mesaj 1-160 karakter olmalıdır.' };
-    }
-
-    const url = `${netgsm.baseUrl}${netgsm.endpoint}`;
+    const url = `${netgsm.baseUrl}${endpoint}`;
     const authToken = Buffer.from(`${netgsm.username}:${netgsm.usercode}`).toString('base64');
-
-    const payload = {
-        msgheader: netgsm.msgheader,
-        msg: message,
-        no: formattedPhone,
-    };
-
     try {
         const response = await axios.post(url, payload, {
             headers: {
@@ -92,18 +79,54 @@ async function sendOtpSms(phone, message) {
         }
 
         const errMsg = ERROR_CODES[data?.code] || data?.description || 'Bilinmeyen hata';
-        console.error('[NetGSM] API hatası:', data?.code, errMsg);
-        return { success: false, error: errMsg };
+        console.error(`[NetGSM] ${label} API hatası:`, data?.code, errMsg);
+        return { success: false, error: errMsg, code: data?.code, transient: TRANSIENT_CODES.has(String(data?.code)) };
     } catch (error) {
         if (error.response?.data) {
             const code = error.response.data?.code;
             const errMsg = ERROR_CODES[code] || error.response.data?.description || 'API hatası';
-            console.error('[NetGSM] API hatası:', code, errMsg);
-            return { success: false, error: errMsg };
+            console.error(`[NetGSM] ${label} API hatası:`, code, errMsg);
+            const transient = TRANSIENT_CODES.has(String(code)) || (error.response.status >= 500 && !ERROR_CODES[code]);
+            return { success: false, error: errMsg, code, transient };
         }
-        console.error('[NetGSM] Bağlantı hatası:', error.message);
-        return { success: false, error: 'SMS gönderilemedi. Lütfen tekrar deneyin.' };
+        console.error(`[NetGSM] ${label} bağlantı hatası:`, error.message);
+        return { success: false, error: 'SMS gönderilemedi. Lütfen tekrar deneyin.', transient: true };
     }
+}
+
+async function sendOtpSms(phone, message) {
+    const netgsm = config.netgsm;
+    if (!netgsm?.username || !netgsm?.usercode || !netgsm?.msgheader) {
+        console.error('[NetGSM] Konfigürasyon eksik. .env dosyasında NETGSM_USERNAME, NETGSM_USERCODE, NETGSM_MSGHEADER tanımlı olmalı.');
+        return { success: false, error: 'SMS servisi yapılandırılmamış.' };
+    }
+
+    const formattedPhone = formatPhoneForNetgsm(phone);
+    if (formattedPhone.length < 10 || !formattedPhone.startsWith('5')) {
+        console.error('[NetGSM] Geçersiz telefon formatı:', phone);
+        return { success: false, error: 'Geçersiz telefon numarası.' };
+    }
+
+    if (!message || message.length > 160) {
+        return { success: false, error: 'Mesaj 1-160 karakter olmalıdır.' };
+    }
+
+    const otp = await postNetgsm(netgsm.endpoint, {
+        msgheader: netgsm.msgheader,
+        msg: message,
+        no: formattedPhone,
+    }, 'OTP');
+    if (otp.success || !isTransient(otp)) return { ...otp, channel: 'otp' };
+
+    console.warn('[NetGSM] OTP servisi yanıt vermedi; normal SMS ile yeniden gönderiliyor.');
+    const fallback = await postNetgsm(FALLBACK_ENDPOINT, {
+        msgheader: netgsm.msgheader,
+        encoding: 'TR',
+        iysfilter: '0',
+        messages: [{ msg: message, no: formattedPhone }],
+    }, 'Yedek SMS');
+    if (fallback.success) console.warn('[NetGSM] Yedek SMS gönderildi.', { jobId: fallback.jobId });
+    return { ...fallback, channel: 'sms' };
 }
 
 module.exports = {
